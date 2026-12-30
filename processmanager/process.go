@@ -2,7 +2,7 @@ package processmanager
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"sync"
@@ -18,14 +18,11 @@ import (
 type Process struct {
 	pmlogger internallogger.IntLogger
 	sync.RWMutex
-	config         *configfile.Process
-	exiting        bool
-	exited         bool
-	exitcode       int
-	shutdown       chan bool
-	sigChan        chan os.Signal
-	proc           *exec.Cmd
-	closePipesChan chan bool
+	config  *configfile.Process
+	exited  bool
+	ctx     context.Context
+	sigChan chan os.Signal
+	proc    *exec.Cmd
 }
 
 func (p *Process) running() bool {
@@ -34,111 +31,79 @@ func (p *Process) running() bool {
 	return !p.exited
 }
 
-func (p *Process) processStartDelay() {
-	if p.config.StartDelay != 0 {
-		p.pmlogger.Printf("Process start is configured for delayed start of %d seconds.\n", p.config.StartDelay)
-		time.Sleep(time.Second * time.Duration(p.config.StartDelay))
+func (p *Process) processStartDelay() error {
+	if p.ctx == nil {
+		p.ctx = context.Background()
 	}
-}
-
-// runProcess will spawn a child process and return only once that child
-// has exited either good or bad.
-func (p *Process) runProcess(processType string) *processEnd {
-	finalState := &processEnd{
-		Name:        p.config.Name,
-		ProcessType: processType,
-		ExitCode:    -1,
-	}
-
-	p.processStartDelay()
-
-	if err := p.proc.Start(); err != nil {
-		p.exitcode = 1
-		finalState.Error = err
-		finalState.ExitCode = 1
-		return finalState
-	}
-
-	// Wait for the process to finish
-	done := make(chan error, 1)
-	go func() {
-		done <- p.proc.Wait()
-		// Close the pipes that redirect std out and err
-		p.closePipesChan <- true
-	}()
-	var timeoutError error = nil
-	var timerOnce sync.Once
-
-	// Wait for signals
-	go func() {
-		exitTimeout := make(chan bool, 1)
-	loop0:
-		for {
-			select {
-			case signal := <-p.sigChan:
-				p.Lock()
-				p.exiting = true
-				p.Unlock()
-				// Collect signals and pass them onto the main command that we are running.
-				err := p.proc.Process.Signal(signal)
-				if err != nil {
-					// Failed to send signal to process
-					// Sent to done because the process will never end
-					done <- fmt.Errorf("failed to send signal %s to running instance of %s. Allowing crash when process manager dies", signal, p.config.CMD)
-				}
-				// Signals SIGTERM, SIGINT and SIGKILL will cause the app to stop.
-				// This means we need to kill the app if it fails to stop itself.
-				// The app getting the signal should be enough to stop it. There
-				// is a race condition here though. If the app is killed and we
-				// read its state just before it gets updated. We will get an
-				// incorrect state. Very low probability so not fixing unless required.
-				switch signal {
-				case syscall.SIGTERM, syscall.SIGINT, syscall.SIGKILL:
-					// We need to timeout after a specified time.
-					// If no time is specified we give it a long timer of 30 seconds.
-					// This should be long enough for 99% of processes.
-					if p.config.TermTimeout == 0 {
-						p.config.TermTimeout = 30
-					}
-
-					timerOnce.Do(func() {
-						time.AfterFunc(time.Duration(p.config.TermTimeout)*time.Second, func() {
-							exitTimeout <- p.running()
-						})
-					})
-				}
-			case timeout := <-exitTimeout:
-				if timeout {
-					err := p.proc.Process.Kill()
-					if err != nil {
-						timeoutError = fmt.Errorf("failed to terminate %s", p.config.CMD)
-					}
-				}
-				break loop0
-			}
+	if p.config.StartDelay > 0 {
+		timer := time.NewTimer(time.Duration(p.config.StartDelay) * time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-p.ctx.Done():
 		}
-	}()
-
-	// Wait here to get an err.
-	// It could be nil which would indicate that the process exited without an error.
-	// It could be an exec.ExitError which would indicate that the process terminated badly.
-	// We will try to get the error but its not possible in all OSs.
-	// This should work on Linux and Windows. See below for more details:
-	// https://stackoverflow.com/questions/10385551/get-exit-code-go
-	finalState.Error = <-done
-	// If the process is killed because of a timeout, we need to indicate that.
-	// We still get a message on the channel because the process ends.
-	if timeoutError != nil {
-		finalState.Error = timeoutError
 	}
-
-	p.Lock()
-	p.exited = true
-	p.Unlock()
-
-	finalState.ExitCode = readExitError(finalState.Error)
-	return finalState
+	return p.ctx.Err()
 }
+
+// Only this goroutine owns the termination timer and the final result.
+func (p *Process) runProcess(kind string) *processEnd {
+	state := &processEnd{Name: p.config.Name, ProcessType: kind, ExitCode: 1}
+	defer func() { p.Lock(); p.exited = true; p.Unlock() }()
+	if err := p.processStartDelay(); err != nil {
+		state.Error = err
+		return state
+	}
+	prepareGroup(p.proc)
+	// Descendants may keep the output descriptors open after their parent exits.
+	p.proc.WaitDelay = 2 * time.Second
+	if err := p.proc.Start(); err != nil {
+		state.Error = err
+		return state
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.proc.Wait() }()
+	stop := p.ctx.Done()
+	var deadline <-chan time.Time
+	for {
+		var sig os.Signal
+		select {
+		case err := <-done:
+			// WaitDelay is only returned on a clean exit with inherited descriptors.
+			if errors.Is(err, exec.ErrWaitDelay) {
+				err = nil
+			}
+			state.Error = err
+			state.ExitCode = readExitError(err)
+			return state
+		case <-stop:
+			stop = nil
+			sig = syscall.SIGTERM
+			if context.Cause(p.ctx) == ErrInterrupt {
+				sig = syscall.SIGINT
+			}
+		case sig = <-p.sigChan:
+		case <-deadline:
+			deadline = nil
+			sig = os.Kill
+		}
+		if err := signalGroup(p.proc, sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			p.pmlogger.Errorf("Failed to forward %v: %v\n", sig, err)
+		}
+		if (sig == syscall.SIGTERM || sig == syscall.SIGINT) && deadline == nil {
+			timeout := p.config.TermTimeout
+			if timeout <= 0 {
+				timeout = 30
+			}
+			timer := time.NewTimer(time.Duration(timeout) * time.Second)
+			defer timer.Stop()
+			deadline = timer.C
+		}
+	}
+}
+
+// ErrInterrupt distinguishes an operator interrupt from a sibling shutdown.
+var ErrInterrupt = errors.New("interrupted")
 
 // ReadExitError attempts to get the correct exit code from the process
 func readExitError(e error) int {
@@ -159,21 +124,36 @@ func readExitError(e error) int {
 			return 1
 		}
 	}
+	if e != nil {
+		return 1
+	}
 	return 0
 }
 
 // RunSecretProcess will execute the secret process and pass back the STDOUT and STDERR.
 // Any error will indicate that the process did not complete successfully.
 func RunSecretProcess(secretConfig configfile.SecretProcess, logger internallogger.IntLogger) (stdoutOutput, stderrOutout string, err error) {
+	return RunSecretProcessContext(context.Background(), secretConfig, logger)
+}
+
+// RunSecretProcessContext bounds secret collection by both startup cancellation and provider timeout.
+func RunSecretProcessContext(parent context.Context, secretConfig configfile.SecretProcess, logger internallogger.IntLogger) (string, string, error) {
 	logger.Printf("Collecting secrets from process %s\n", secretConfig.Name)
 	ctx, cancel := context.WithTimeout(
-		context.Background(),
+		parent,
 		time.Second*time.Duration(secretConfig.TermTimeout),
 	)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, secretConfig.CMD, secretConfig.Args...)
 
+	cmd.Dir = secretConfig.WorkingDirectory
+	prepareGroup(cmd)
+	cmd.Cancel = func() error { return signalGroup(cmd, os.Kill) }
+	cmd.WaitDelay = 2 * time.Second
 	stdout, err := cmd.Output()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = ctx.Err()
+	}
 	if err != nil {
 		stdout := []byte{}
 		if exitCode := readExitError(err); exitCode != 0 {

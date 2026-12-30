@@ -50,8 +50,7 @@ func TestProcessNoStartDelay(t *testing.T) {
 	}
 }
 
-// makeTestProcess builds a Process wired for testing. closePipesChan is buffered
-// so the send inside runProcess never blocks even when no pipe drainer is running.
+// makeTestProcess builds a Process wired for testing.
 func makeTestProcess(t *testing.T, cmd string, args ...string) *Process {
 	t.Helper()
 	return &Process{
@@ -60,10 +59,10 @@ func makeTestProcess(t *testing.T, cmd string, args ...string) *Process {
 			CMD:  cmd,
 			Args: args,
 		},
-		pmlogger:       internallogger.NewFakeLogger(),
-		sigChan:        make(chan os.Signal, 1),
-		closePipesChan: make(chan bool, 1),
-		proc:           exec.Command(cmd, args...),
+		pmlogger: internallogger.NewFakeLogger(),
+		sigChan:  make(chan os.Signal, 1),
+
+		proc: exec.Command(cmd, args...),
 	}
 }
 
@@ -93,9 +92,9 @@ func TestReadExitError(t *testing.T) {
 			wantCode: 0,
 		},
 		{
-			name:     "plain error returns 0",
+			name:     "plain error returns failure",
 			errFn:    func() error { return errors.New("some error") },
-			wantCode: 0,
+			wantCode: 1,
 		},
 		{
 			name: "exit code 42",

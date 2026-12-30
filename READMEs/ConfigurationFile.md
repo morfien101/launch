@@ -47,8 +47,7 @@ process_manager:
   debug_logging: (true|false)
   # Debug options should be off by default. Use them only if you need to.
   debug_options:
-    # Prints the configuration that will be used for running processes. This happens after secrets are collected
-    # and the second config rendering has taken place.
+    # Prints process counts only after the second render; values are withheld.
     show_generated_config: (true|false)
 ```
 

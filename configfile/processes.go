@@ -10,14 +10,16 @@ type Processes struct {
 // Process is a struct that consumes a yaml configration and holds config for a
 // process that needs to be run.
 type Process struct {
-	Name             string        `yaml:"name"`
-	CMD              string        `yaml:"command"`
-	Args             []string      `yaml:"arguments"`
-	LoggerConfig     LoggingConfig `yaml:"logging_config"`
-	CombindOutput    bool          `yaml:"combine_output,omitempty"`
-	TermTimeout      int           `yaml:"termination_timeout_seconds,omitempty"`
-	StartDelay       int           `yaml:"start_delay_seconds,omitempty"`
-	WorkingDirectory string        `yaml:"working_dir,omitempty"`
+	Name         string        `yaml:"name"`
+	CMD          string        `yaml:"command"`
+	Args         []string      `yaml:"arguments"`
+	LoggerConfig LoggingConfig `yaml:"logging_config"`
+	// Deprecated: use CombinedOutput.
+	CombindOutput    bool   `yaml:"-"`
+	CombinedOutput   bool   `yaml:"combine_output,omitempty"`
+	TermTimeout      int    `yaml:"termination_timeout_seconds,omitempty"`
+	StartDelay       int    `yaml:"start_delay_seconds,omitempty"`
+	WorkingDirectory string `yaml:"working_dir,omitempty"`
 }
 
 // SecretProcess is a struct that consumes a yaml configration and holds config for a

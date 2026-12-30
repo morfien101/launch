@@ -33,7 +33,6 @@ processes:
       - -stdout
       - -spam-size
       - 20
-    restart_count: 2
   # - name: TestBin2
   #   command: /testbin
   #   arguments:
