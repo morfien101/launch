@@ -22,9 +22,6 @@ const (
 	STDERR = Pipe("e")
 	// STDOUT is used to indicate a message was from stdout
 	STDOUT = Pipe("o")
-	// logBufferSize is how many logs can be in queue for each logging end point before we
-	// start dropping messages
-	logBufferSize = 10
 )
 
 // LogMessage is the box that needs to be created to ship a message to a
@@ -38,9 +35,9 @@ type LogMessage struct {
 
 // LogManager is used to collect, route and submit logs to the correct logging engines.
 type LogManager struct {
-	logChan          chan LogMessage
-	workersList      []*logworker
-	waitgroup        sync.WaitGroup
+	mu               sync.RWMutex
+	workers          sync.WaitGroup
+	buffer           int
 	defaultConfig    configfile.DefaultLoggerDetails
 	availableLoggers map[string]Logger
 	activeLoggers    map[string]Logger
@@ -51,8 +48,7 @@ type LogManager struct {
 // New will create a new LogManager
 func New(loggingBuffer int, defaultConfig configfile.DefaultLoggerDetails) *LogManager {
 	lm := &LogManager{
-		logChan:       make(chan LogMessage, loggingBuffer),
-		workersList:   make([]*logworker, 0),
+		buffer:        loggingBuffer,
 		defaultConfig: defaultConfig,
 		activeLoggers: make(map[string]Logger),
 		activeLoggerQ: make(map[string]chan *LogMessage),
@@ -110,13 +106,15 @@ func (lm *LogManager) StartLoggers(processes configfile.Processes, PMConf config
 }
 
 func (lm *LogManager) startLogRouter(id string, logger Logger) {
-	c := make(chan *LogMessage, logBufferSize)
+	c := make(chan *LogMessage, lm.buffer)
 	lm.activeLoggerQ[id] = c
-
-	worker := newWorker(logger)
-	lm.workersList = append(lm.workersList, worker)
-
-	go worker.route(c)
+	lm.workers.Add(1)
+	go func() {
+		defer lm.workers.Done()
+		for msg := range c {
+			logger.Submit(*msg)
+		}
+	}()
 }
 
 func (lm *LogManager) startLogger(conf configfile.LoggingConfig) error {
@@ -137,8 +135,10 @@ func (lm *LogManager) startLogger(conf configfile.LoggingConfig) error {
 }
 
 // Submit is used to push log messages in to the router queue.
-// If the queue is full we will drop the message.
+// When a queue is full, apply backpressure until a worker receives.
 func (lm *LogManager) Submit(log LogMessage) {
+	lm.mu.RLock()
+	defer lm.mu.RUnlock()
 	if lm.terminated {
 		return
 	}
@@ -149,23 +149,17 @@ func (lm *LogManager) Submit(log LogMessage) {
 
 // Shutdown is used to gracefully shutdown all the loggers and log routers.
 func (lm *LogManager) Shutdown() []error {
-	// There may be some lagging go funcs that are sending log messages.
-	// Unfortunately we can't know for sure. So we can only assume that
-	// the point we have called shutdown, all the important logs have arrived.
-	// Mark the log manager as terminated and that we can't accept more
-	// logs from this point on.
+	lm.mu.Lock()
+	if lm.terminated {
+		lm.mu.Unlock()
+		return nil
+	}
 	lm.terminated = true
-
-	// Drain the queues
-	//close the channels for the loggers
 	for _, ch := range lm.activeLoggerQ {
 		close(ch)
 	}
-	// Collect the waitgroups. Wait for each one to
-	// free up
-	for _, worker := range lm.workersList {
-		worker.waitGroup().Wait()
-	}
+	lm.mu.Unlock()
+	lm.workers.Wait()
 
 	// Each logger needs to shutdown.
 	// So we need to loop through all the active loggers and call the shutdown function.
@@ -204,46 +198,4 @@ func (lm *LogManager) Shutdown() []error {
 
 	// return once we are done
 	return errList
-}
-
-// The logworker is used to route logs into the logger that they want to use.
-type logworker struct {
-	myLogger Logger
-	wg       *sync.WaitGroup
-}
-
-func newWorker(logger Logger) *logworker {
-	return &logworker{
-		myLogger: logger,
-		wg:       &sync.WaitGroup{},
-	}
-
-}
-
-// route is is the worker function. It will accept message as they come in on the input channel
-// and call the Submit func for the logger that has been allocated to it.
-func (lw *logworker) route(input chan *LogMessage) {
-	lw.wg.Add(1)
-	for {
-		select {
-		case log, ok := <-input:
-			if !ok {
-				// Queue is closed, no more logs expected therefore stopping.
-				lw.wg.Done()
-				return
-			}
-			// Push the message into the logger.
-			// The submit is a hand over to the logger. It is responsible for the
-			// log from this point on.
-			lw.myLogger.Submit(*log)
-		}
-	}
-}
-
-// waitGroup gives the reference the sync wait group.
-// This can be used to determine when this worker is finished.
-// Its expected that the caller should also close the input channel to the worker
-// to get the worker to free the wait group.
-func (lw *logworker) waitGroup() *sync.WaitGroup {
-	return lw.wg
 }

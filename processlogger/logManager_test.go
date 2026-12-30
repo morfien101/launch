@@ -2,7 +2,6 @@ package processlogger
 
 import (
 	"testing"
-	"time"
 
 	"github.com/morfien101/launch/configfile"
 	"github.com/silverstagtech/gotracer"
@@ -19,7 +18,9 @@ func (tr *trace) Start() error {
 	return nil
 }
 func (tr *trace) Shutdown() chan error {
-	return nil
+	ch := make(chan error)
+	close(ch)
+	return ch
 }
 func (tr *trace) Submit(msg LogMessage) {
 	tr.logger.Send(msg.Message)
@@ -103,11 +104,9 @@ func TestLogger(t *testing.T) {
 		t.Logf("Failed to create correct number of channels for logs. Want %d, Got: %d", 2, len(logManager.activeLoggerQ))
 		t.Fail()
 	}
-	// Give the logger a bit of time to flush the logs
-	// It can't be too much as we need to make sure its still fast enough
-	time.Sleep(time.Millisecond * 2)
-
-	// Tracer 1 will get 2 message as we send to more than 1 logging engine on a process
+	if errs := logManager.Shutdown(); len(errs) > 0 {
+		t.Fatal(errs)
+	}
 	if tracer1.logger.Len() != 1 {
 		t.Logf("Tracer 1 does not have the correct number of messages. Want: %d, Got: %d", 1, tracer1.logger.Len())
 		t.Fail()

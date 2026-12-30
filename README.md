@@ -41,6 +41,14 @@ Run sequentially after secrets. Use these for setup tasks — running migrations
 
 The long-running processes in your container. They start in parallel and are expected to run for the lifetime of the container. If any one of them exits, Launch sends SIGTERM to all the others.
 
+## Shutdown and output contracts
+
+- The first main result determines the container status. A failed start, signal death or supervision error returns 1; an ordinary exit passes through its code. Siblings stopped during shutdown cannot overwrite that result. Init or secret failures return 1. Cancellation before a delayed process starts counts as a failed start if it is the first result. With no main processes, successful initialization returns 0.
+- SIGTERM and SIGINT cancel startup delays and request shutdown. The child gets its configured grace period before forced termination. On Linux and macOS signals target the child's process group; a process that creates a separate session can escape that group. SIGHUP is a best-effort reload notification, not a shutdown request.
+- On Linux as PID 1, Launch uses a small reaper and runs the supervisor in a second copy of itself via `/proc/self/exe` (requires procfs). This separates adopted descendants from direct children managed with `exec.Cmd.Wait`.
+- Partial lines are buffered until newline or EOF. A line reaching 1 MiB is emitted as a separate record to bound memory. `combine_output: true` merges stderr into stdout. Output readers have a two-second grace period for inherited descriptors after a child exits.
+- Debug config output is limited to counts. Treat the configuration and all processes as trusted: collected variables are inherited, and applications can still log their own secrets.
+
 ## Configuration
 
 The configuration is driven by a YAML file. Run the following to generate an annotated example:

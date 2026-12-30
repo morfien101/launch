@@ -2,7 +2,7 @@ package configfile
 
 import (
 	"fmt"
-	"io/ioutil"
+	"os"
 
 	"github.com/morfien101/launch/configfile/templating"
 	"gopkg.in/yaml.v2"
@@ -19,7 +19,7 @@ type Config struct {
 // specified. An error is also returned if something goes wrong.
 func New(filePath string) (*Config, error) {
 	// Digest the config file
-	fileBytes, err := ioutil.ReadFile(filePath)
+	fileBytes, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("could not read config file. Error: %s", err)
 	}
@@ -64,7 +64,6 @@ func (cf *Config) setDefaultSecretTimeout() {
 // The process logging name should the be name given to the process
 //
 // NOTE: setDefaultLoggerConfig should be called first
-//
 func (cf *Config) setDefaultProcessLogger() {
 	setName := func(proc *Process) {
 		proc.LoggerConfig.ProcessName = proc.Name

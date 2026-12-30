@@ -2,13 +2,12 @@
 package processmanager
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/morfien101/launch/bytepipe"
 	"github.com/morfien101/launch/configfile"
@@ -18,22 +17,22 @@ import (
 )
 
 const (
-	initProcess   = "init"
-	mainProcess   = "main"
-	secretProcess = "secret"
+	initProcess = "init"
+	mainProcess = "main"
 )
 
-// ProcessManger holds the config and state of the running processes.
-type ProcessManger struct {
-	config        configfile.Processes
-	logger        *processlogger.LogManager
-	pmlogger      internallogger.IntLogger
-	mainProcesses []*Process
-	EndList       []*processEnd
-	wg            sync.WaitGroup
-	tumble        chan bool
-	shuttingDown  bool
+// ProcessManager owns one startup sequence and its exit summary.
+type ProcessManager struct {
+	config   configfile.Processes
+	logger   *processlogger.LogManager
+	pmlogger internallogger.IntLogger
+	ctx      context.Context
+	EndList  []*processEnd
+	exitCode int
 }
+
+// ProcessManger preserves the original exported spelling.
+type ProcessManger = ProcessManager
 
 type processEnd struct {
 	Name        string `json:"name"`
@@ -43,150 +42,56 @@ type processEnd struct {
 }
 
 // New will create a ProcessManager with the supplied config and return it
-func New(
-	config configfile.Processes,
-	logManager *processlogger.LogManager,
-	pmlogger internallogger.IntLogger,
-) *ProcessManger {
-	pm := &ProcessManger{
-		config:   config,
-		logger:   logManager,
-		pmlogger: pmlogger,
-		tumble:   make(chan bool, 1),
-	}
-
-	// Once we get a single process fail we shutdown everything.
-	// A SIGTERM is sent to the master signal channel
-	go pm.terminator()
-
-	return pm
+func New(config configfile.Processes, logManager *processlogger.LogManager, logger internallogger.IntLogger) *ProcessManager {
+	return NewWithContext(context.Background(), config, logManager, logger)
 }
 
-// terminator is used when we need to terminate the processes in the Main processes stack.
-// This is normally because either it has errored and failed or it has finished.
-func (pm *ProcessManger) terminator() {
-	pm.pmlogger.Debugf("Starting termination watcher\n")
-	for range pm.tumble {
-		pm.pmlogger.Debugf("Starting the tumble of stacks\n")
-		// If the process manager is already shutting down we will get a few
-		// signals from the processes as the stack starts breaking down.
-		// We can safely discard them since we expect them.
-		if pm.shuttingDown {
-			pm.pmlogger.Debugf("Already in shutdown process skipping signal replication\n")
-			continue
-		}
-		// If we are not in shutdown mode trigger it. Them mark it as shutting down.
-		pm.shuttingDown = true
-		// We only need to send signals to propagate if we have started some mains.
-		if pm.mainProcesses != nil {
-			signalreplicator.Send(syscall.SIGTERM)
-			pm.pmlogger.Debugf("Sending %s signal to replicator\n", syscall.SIGTERM)
-		}
-	}
+func NewWithContext(ctx context.Context, config configfile.Processes, logManager *processlogger.LogManager, logger internallogger.IntLogger) *ProcessManager {
+	return &ProcessManager{ctx: ctx, config: config, logger: logManager, pmlogger: logger}
 }
 
-// RunInitProcesses will run all of the processes that are under the
-// init processes configuration. All init processes will be run sequentially
-// in the order supplied and MUST return success before the next is started.
-// If a process does not return successfully an error is returned and further
-// processing will stop.
-func (pm *ProcessManger) RunInitProcesses() (string, error) {
+func (pm *ProcessManager) RunInitProcesses() (string, error) {
 	pm.pmlogger.Println("Starting Init Processes")
-	// Start the main processes
-	for _, procConfig := range pm.config.InitProcesses {
-		if err := pm.runInitProc(procConfig); err != nil {
-			return pm.exitStatusFormatter(), err
+	for _, cfg := range pm.config.InitProcesses {
+		result := pm.run(pm.ctx, cfg, initProcess)
+		pm.EndList = append(pm.EndList, result)
+		if result.Error != nil {
+			return pm.exitStatusFormatter(), fmt.Errorf("init process %s failed (status %d)", cfg.Name, result.ExitCode)
 		}
 	}
 	return "", nil
 }
 
-func (pm *ProcessManger) runInitProc(procConfig *configfile.Process) error {
-	// Create a process object
-	proc := &Process{
-		config:   procConfig,
-		pmlogger: pm.pmlogger,
-		sigChan:  make(chan os.Signal, 1),
-	}
-	pm.pmlogger.Debugf("Attempting to run %s.\n", proc.config.CMD)
-	// setup logging hooks
-	// If this fails we can't carry on.
-	err := pm.setupProcess(proc)
-	if err != nil {
-		return err
-	}
+// ExitCode is valid once the RunMainProcesses summary has been received.
+func (pm *ProcessManager) ExitCode() int { return pm.exitCode }
 
-	// Run the process
-	endstate := proc.runProcess(initProcess)
-	signalreplicator.Remove(proc.sigChan)
-	pm.pmlogger.Debugf("Finished running %s.\n", proc.config.CMD)
-	pm.EndList = append(pm.EndList, endstate)
-	if endstate.Error != nil {
-		pm.pmlogger.Debugln("The last init command failed. Stack will now tumble.")
-		pm.tumble <- true
-
-		return fmt.Errorf("Process %s failed. Error reported: %s", procConfig.Name, endstate.Error)
-	}
-	return nil
-}
-
-// RunMainProcesses will start the processes listed in sequential order.
-// Processes are expected to start and stay running. A failure of one
-// will cause all the ProcessManger to send termination signals to all
-// remaining and subsequently kill the processes manager.
-func (pm *ProcessManger) RunMainProcesses() (chan string, error) {
-	// We need to wait for signals and repeat them into the processes
-	pm.pmlogger.Debugln("Starting signal catcher go func")
-
+// RunMainProcesses preserves the summary channel API. The first result owns
+// the exit status; terminating siblings must not overwrite it.
+func (pm *ProcessManager) RunMainProcesses() (chan string, error) {
 	pm.pmlogger.Println("Starting Main Processes")
-	// Start the main processes
-	for _, procConfig := range pm.config.MainProcesses {
-		// Create a process object
-		pm.wg.Add(1)
-		pm.pmlogger.Debugf("Adding %s to the list of main processes.\n", procConfig.CMD)
-		proc := &Process{
-			config:   procConfig,
-			pmlogger: pm.pmlogger,
-			sigChan:  make(chan os.Signal, 1),
-			shutdown: make(chan bool, 1),
-		}
-		pm.mainProcesses = append(pm.mainProcesses, proc)
-		// setup logging hooks
-		// If this fails we can't carry on.
-		err := pm.setupProcess(proc)
-		if err != nil {
-			return nil, err
-		}
-		// Run the process
-		go func() {
-			pm.pmlogger.Debugf("Starting %s.\n", proc.config.CMD)
-			endstate := proc.runProcess(mainProcess)
-			signalreplicator.Remove(proc.sigChan)
-			pm.EndList = append(pm.EndList, endstate)
-			pm.pmlogger.Debugf("%s has terminated.\n", proc.config.CMD)
-			pm.tumble <- true
-			pm.wg.Done()
-		}()
+	ctx, cancel := context.WithCancel(pm.ctx)
+	results := make(chan *processEnd, len(pm.config.MainProcesses))
+	for _, cfg := range pm.config.MainProcesses {
+		go func(cfg *configfile.Process) { results <- pm.run(ctx, cfg, mainProcess) }(cfg)
 	}
-
-	exitStatusTextChan := make(chan string, 1)
-	go pm.waitMain(exitStatusTextChan)
-
-	return exitStatusTextChan, nil
+	summary := make(chan string, 1)
+	go func() {
+		defer cancel()
+		defer close(summary)
+		for i := range pm.config.MainProcesses {
+			result := <-results
+			if i == 0 {
+				pm.exitCode = result.ExitCode
+				cancel()
+			}
+			pm.EndList = append(pm.EndList, result)
+		}
+		summary <- pm.exitStatusFormatter()
+	}()
+	return summary, nil
 }
 
-func (pm *ProcessManger) waitMain(output chan string) {
-	pm.pmlogger.Debugln("Starting wait on waitgroup for main processes.")
-	// Wait until all the waitgroups have closed off.
-	// This means all the processes have stopped.
-	pm.wg.Wait()
-	pm.pmlogger.Debugln("passed waitgroup for main processes.")
-	// Write to the queue and close it to signal this is complete.
-	output <- pm.exitStatusFormatter()
-	close(output)
-}
-
-func (pm *ProcessManger) exitStatusFormatter() string {
+func (pm *ProcessManager) exitStatusFormatter() string {
 	b, err := json.Marshal(pm.EndList)
 	if err != nil {
 		pm.pmlogger.Debugf("Error generating end state. Error: %s\n", err)
@@ -194,83 +99,32 @@ func (pm *ProcessManger) exitStatusFormatter() string {
 	return string(b)
 }
 
-// Setup Process will link create the process object and also link the stdout and stderr.
-// An error is returned if anything fails.
-func (pm *ProcessManger) setupProcess(proc *Process) error {
-	execProc, stdout, stderr, err := createRunableProcess(proc.config, proc.sigChan)
-	if err != nil {
-		return err
-	}
-	proc.proc = execProc
-	proc.closePipesChan = pm.redirectOutput(stdout, stderr, proc.config.LoggerConfig)
-
-	return nil
-}
-
-// createRunableProcess will create a process that can be run later. It will also make sure that the
-// output pipes have been linked.
-// We can use this in processes managed by the process manager or secret processes which are just
-// single processes.
-func createRunableProcess(
-	config *configfile.Process,
-	signalChan chan os.Signal,
-) (*exec.Cmd, *bytepipe.BytePipe, *bytepipe.BytePipe, error) {
-	signalreplicator.Register(signalChan)
-	execProc := exec.Command(config.CMD, config.Args...)
-
-	// If we have a working dir. Set it here.
-	if config.WorkingDirectory != "" {
-		execProc.Dir = config.WorkingDirectory
-	}
-
-	stdout := bytepipe.New()
-	stderr := bytepipe.New()
-
-	execProc.Stdout = stdout
-	execProc.Stderr = stderr
-
-	return execProc, stdout, stderr, nil
-}
-
-// redirectOutput will take the pipes of the process and redirect it to the logger for the process
-func (pm *ProcessManger) redirectOutput(stdout, stderr *bytepipe.BytePipe, config configfile.LoggingConfig) chan bool {
-	closePipeTrigger := make(chan bool, 1)
-	go func() {
-		<-closePipeTrigger
-		stdout.Close()
-		stderr.Close()
-	}()
-
-	newLog := func(from processlogger.Pipe, msg string) processlogger.LogMessage {
-		return processlogger.LogMessage{
-			Source:  config.ProcessName,
-			Pipe:    from,
-			Config:  config,
-			Message: msg,
+// Each invocation owns its readers, including on a failed or cancelled start.
+func (pm *ProcessManager) run(ctx context.Context, cfg *configfile.Process, kind string) *processEnd {
+	cmd := exec.Command(cfg.CMD, cfg.Args...)
+	cmd.Dir = cfg.WorkingDirectory
+	p := &Process{config: cfg, ctx: ctx, proc: cmd, pmlogger: pm.pmlogger, sigChan: make(chan os.Signal, 1)}
+	signalreplicator.Register(p.sigChan)
+	defer signalreplicator.Remove(p.sigChan)
+	stdout, stderr := bytepipe.New(), bytepipe.New()
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	var readers sync.WaitGroup
+	drain := func(pipe *bytepipe.BytePipe, stream processlogger.Pipe) {
+		defer readers.Done()
+		for line := range pipe.Ready {
+			pm.logger.Submit(processlogger.LogMessage{Source: cfg.LoggerConfig.ProcessName, Pipe: stream, Config: cfg.LoggerConfig, Message: line})
 		}
 	}
-	pm.wg.Add(1)
-	go func() {
-		for stdoutData := range stdout.Ready {
-			for _, s := range strings.Split(stdoutData, "\n") {
-				if len(s) != 0 {
-					pm.logger.Submit(newLog(processlogger.STDOUT, s+"\n"))
-				}
-			}
-		}
-		pm.wg.Done()
-	}()
-	pm.wg.Add(1)
-	go func() {
-		for stderrData := range stderr.Ready {
-			for _, s := range strings.Split(stderrData, "\n") {
-				if len(s) != 0 {
-					pm.logger.Submit(newLog(processlogger.STDERR, s+"\n"))
-				}
-			}
-		}
-		pm.wg.Done()
-	}()
-
-	return closePipeTrigger
+	readers.Add(2)
+	go drain(stdout, processlogger.STDOUT)
+	go drain(stderr, processlogger.STDERR)
+	if cfg.CombinedOutput || cfg.CombindOutput {
+		cmd.Stderr = stdout
+	}
+	result := p.runProcess(kind)
+	stdout.Close()
+	stderr.Close()
+	readers.Wait()
+	return result
 }

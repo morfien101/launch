@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -24,7 +25,7 @@ import (
 
 var (
 	// version and timestamp are expected to be passed in at build time.
-	buildVersion   = "0.5.0"
+	buildVersion   = "dev"
 	buildTimestamp = ""
 )
 
@@ -60,9 +61,9 @@ The error was: %s`, err)
 		return
 	}
 
-	// Setup signal capture
-	signals := make(chan os.Signal, 1)
+	signals := make(chan os.Signal, 16)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	runInit(signals)
 
 	// Create a limited logger that will be thrown away once we fired up our actual loggers.
 	loggers := processlogger.New(
@@ -84,14 +85,17 @@ The error was: %s`, err)
 		terminate(1, loggers)
 	}
 
-	// At this point we can start to handle signals.
+	ctx, cancel := context.WithCancelCause(context.Background())
 	go func() {
-		for receivedSignal := range signals {
-			// Signals can come from inside and outside. The signals can come from the user/deamon running the container
-			// or it can come from a process termination. In either case we need to send the signals to the replicator
-			// to forward it onto the running processes.
-			pmlogger.Printf("Got signal '%s'\n", receivedSignal)
-			signalreplicator.Send(receivedSignal)
+		for sig := range signals {
+			switch sig {
+			case syscall.SIGHUP:
+				signalreplicator.Send(sig)
+			case syscall.SIGINT:
+				cancel(processmanager.ErrInterrupt)
+			default:
+				cancel(context.Canceled)
+			}
 		}
 	}()
 
@@ -100,7 +104,7 @@ The error was: %s`, err)
 	// the full loggers. Some of them will require secrets from the collection
 	// about to take place.
 	pmlogger.Println("Attempting to collect secrets")
-	err = collectSecrets(config.Processes.SecretProcess, pmlogger)
+	err = collectSecrets(ctx, config.Processes.SecretProcess, pmlogger)
 	if err != nil {
 		pmlogger.Errorf("Failed to collect secrets. Error: %s\n", err)
 		terminate(1, loggers)
@@ -110,31 +114,33 @@ The error was: %s`, err)
 	pmlogger.Println("Rendering configuration again with secrets in place")
 	config, err = configfile.New(*flagConfigFilePath)
 	if err != nil {
-		pmlogger.Errorf("Failed to recreate the configuration. Error: %s", err)
+		pmlogger.Errorf("Failed to render configuration after secret collection")
 		terminate(1, loggers)
 	}
 
 	pmlogger.Println("Starting full loggers")
 
 	// Start logging engines
+	bootstrap := loggers
 	loggers = processlogger.New(10, config.DefaultLoggerConfig)
 	err = loggers.StartLoggers(config.Processes, config.ProcessManager.LoggerConfig)
 	if err != nil {
 		pmlogger.Errorf("Could not start full logging. Error: %s", err)
-		// Attempt to close what has been opened.
+		bootstrap.Shutdown()
 		terminate(1, loggers)
 	}
 
+	bootstrap.Shutdown()
 	// Start the internal logger now that we know where to log to
 	pmlogger = internallogger.New(config.ProcessManager.LoggerConfig, loggers)
 	pmlogger.DebugOn(config.ProcessManager.DebugLogging)
 	pmlogger.Debugln("Debugging logging for the process manager has been turned on")
 	if config.ProcessManager.DebugOptions.PrintGeneratedConfig {
-		pmlogger.Debugf("Using generated config:\n%s", *config)
+		pmlogger.Debugf("Configuration (values withheld): %d secret, %d init, %d main processes\n", len(config.Processes.SecretProcess), len(config.Processes.InitProcesses), len(config.Processes.MainProcesses))
 	}
 
 	// Get a new proccess manager
-	pm := processmanager.New(config.Processes, loggers, pmlogger)
+	pm := processmanager.NewWithContext(ctx, config.Processes, loggers, pmlogger)
 
 	// Start init processes in order one by one
 	if output, err := pm.RunInitProcesses(); err != nil {
@@ -157,10 +163,10 @@ The error was: %s`, err)
 	pmlogger.Println(endMessage)
 
 	// Shutdown the loggers.
-	terminate(0, loggers)
+	terminate(pm.ExitCode(), loggers)
 }
 
-func collectSecrets(secretConfig []*configfile.SecretProcess, pmlogger *internallogger.InternalLogger) error {
+func collectSecrets(ctx context.Context, secretConfig []*configfile.SecretProcess, pmlogger *internallogger.InternalLogger) error {
 	if len(secretConfig) == 0 {
 		return nil
 	}
@@ -171,19 +177,16 @@ func collectSecrets(secretConfig []*configfile.SecretProcess, pmlogger *internal
 		if secretProc.Skip {
 			continue
 		}
-		stdout, stderr, err := processmanager.RunSecretProcess(*secretProc, pmlogger)
+		stdout, _, err := processmanager.RunSecretProcessContext(ctx, *secretProc, pmlogger)
 		if err != nil {
-			newErr := fmt.Errorf(
-				"there was an error collecting the secrets from %s. STDERR: %s. Internal Error: %s",
-				secretProc.Name,
-				stderr,
-				err,
-			)
-			return newErr
+			return fmt.Errorf("secret provider %s failed", secretProc.Name)
+		}
+		if strings.TrimSpace(stdout) == "" {
+			continue
 		}
 		procsSecrets, err := convertSecretOutput(stdout)
 		if err != nil {
-			return fmt.Errorf("failed to decode the secrets from %s. Error: %s", secretProc.Name, err)
+			return fmt.Errorf("invalid JSON from secret provider %s", secretProc.Name)
 		}
 		if err := addEnvVars(procsSecrets); err != nil {
 			return err

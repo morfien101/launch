@@ -21,10 +21,10 @@ func ExampleConfigFile() (string, error) {
 
 	exampleInitProcesses := []*Process{
 		{
-			Name:          "Process1",
-			CMD:           "/example/bin1",
-			Args:          []string{"--arg1", "two"},
-			CombindOutput: false,
+			Name:           "Process1",
+			CMD:            "/example/bin1",
+			Args:           []string{"--arg1", "two"},
+			CombinedOutput: false,
 			LoggerConfig: LoggingConfig{
 				Engine: "console",
 			},
@@ -36,10 +36,10 @@ func ExampleConfigFile() (string, error) {
 	}
 	exampleMainProcesses := []*Process{
 		{
-			Name:          "Process1",
-			CMD:           "/example/bin1",
-			Args:          []string{"--arg1", "--arg2", "--arg3", "extra"},
-			CombindOutput: false,
+			Name:           "Process1",
+			CMD:            "/example/bin1",
+			Args:           []string{"--arg1", "--arg2", "--arg3", "extra"},
+			CombinedOutput: false,
 		}, {
 			Name: "Process2",
 			CMD:  "/example/bin2",

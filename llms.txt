@@ -42,7 +42,7 @@ process_manager:
     process_name: launch
   debug_logging: false        # Enable verbose debug output
   debug_options:
-    show_generated_config: false  # Print final config after second render
+    show_generated_config: false  # Print counts only; values withheld
 ```
 
 ### processes
@@ -162,7 +162,7 @@ The config file is rendered **twice**: once at container startup, and once after
 
 ## Signal handling
 
-Launch forwards SIGTERM, SIGINT, and SIGKILL to all child processes. If a child does not exit within `termination_timeout_seconds` after receiving the signal, Launch sends SIGKILL to it. The default timeout is 30 seconds if not configured.
+SIGTERM and SIGINT cancel delayed starts and are forwarded to active processes (process groups on Linux and macOS). SIGHUP is best effort. SIGKILL cannot be intercepted. If a child does not exit within `termination_timeout_seconds` after receiving the signal, Launch sends SIGKILL to it. The default timeout is 30 seconds if not configured.
 
 ---
 
